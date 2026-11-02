@@ -133,14 +133,32 @@ _NEVER_TRACK_TOP_LEVEL = frozenset({
     "kanban"})
 
 
-def _is_protected_dir(p: Path) -> bool:
+def _configured_protected_roots() -> frozenset[str] | None:
+    """Read durable immediate-child names; None means the config could not be read."""
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+
+        section = load_user_config_effective(fail_closed=True).get("disk_cleanup", {})
+    except Exception:
+        logger.exception("disk-cleanup: could not read protected roots")
+        return None
+    configured = section.get("protected_roots", []) if isinstance(section, dict) else []
+    if not isinstance(configured, (list, tuple, set)):
+        return frozenset()
+    return frozenset(
+        root for value in configured if isinstance(value, str)
+        if (root := value.strip()) and root not in {".", ".."} and "/" not in root and "\\" not in root
+    )
+
+
+def _is_protected_dir(p: Path, roots: frozenset[str]) -> bool:
     """A tracked DIRECTORY that is HERMES_HOME itself or lives under a protected top-level tree
     (``cache/terminal`` holds terminal snapshots) is never rmtree'd; only its files age out."""
     if not p.is_dir():
         return False
     with contextlib.suppress(ValueError, OSError):
         rel = p.resolve().relative_to(get_hermes_home())
-        return not rel.parts or rel.parts[0] in _EMPTY_DIR_PROTECTED_TOP_LEVEL
+        return not rel.parts or rel.parts[0] in _EMPTY_DIR_PROTECTED_TOP_LEVEL | roots
     return False
 
 @functools.lru_cache(maxsize=8)  # keyed by home: a multiplexed process serves several profiles
@@ -256,11 +274,14 @@ _STALE_SKIP_NOTE = {"cron-output": "", "test": " — under protected tree"}
 
 def dry_run() -> tuple[list[dict], list[dict]]:
     """Return (auto_delete_list, needs_prompt_list) without touching files."""
+    roots = _configured_protected_roots()
+    if roots is None:
+        return [], []
     auto, prompt = [], []
     for item, p, age in _live_items(load_tracked(), datetime.now(UTC)):
         cat = item["category"]
-        # Stale cron-output entries and protected dirs are skipped by quick(); omit them here too.
-        if (cat == "cron-output" and guess_category(p) != "cron-output") or _is_protected_dir(p):
+        # Match quick()'s stale-category and protected-directory checks in the preview.
+        if (cat in _STALE_SKIP_NOTE and guess_category(p, roots=roots) != cat) or _is_protected_dir(p, roots):
             continue
         if _is_auto_delete(cat, age):
             auto.append(item)
@@ -271,12 +292,17 @@ def dry_run() -> tuple[list[dict], list[dict]]:
 
 def quick() -> dict[str, Any]:
     """Safe deterministic cleanup — no prompts. Returns ``{deleted, empty_dirs, freed, errors}``."""
+    roots = _configured_protected_roots()
+    if roots is None:
+        error = "Cleanup skipped: could not read configured protected roots."
+        _log(error)
+        return {"deleted": 0, "empty_dirs": 0, "freed": 0, "errors": [error]}
     deleted = freed = 0
     new_tracked: list[dict] = []
     errors: list[str] = []
     for item, p, age in _live_items(load_tracked(), datetime.now(UTC), log_stale=True):
         cat = item["category"]
-        if cat in _STALE_SKIP_NOTE and (re_cat := guess_category(p)) != cat:
+        if cat in _STALE_SKIP_NOTE and (re_cat := guess_category(p, roots=roots)) != cat:
             # Misclassified stale entry — drop it rather than delete the file.
             _log(f"SKIP stale {cat} entry: {p} (re-classified as {re_cat!r}{_STALE_SKIP_NOTE[cat]})")
             continue
@@ -284,7 +310,7 @@ def quick() -> dict[str, Any]:
         if _is_protected_cron_path(p):
             _log(f"SKIP protected cron path: {p}")
             continue
-        if _is_protected_dir(p):
+        if _is_protected_dir(p, roots):
             _log(f"SKIPPED: {p} (protected top-level dir)")
             continue
         if not _is_auto_delete(cat, age):
@@ -297,7 +323,7 @@ def quick() -> dict[str, Any]:
         else:
             errors.append(err)
             new_tracked.append(item)
-    empty_removed = _sweep_empty_dirs(get_hermes_home())
+    empty_removed = _sweep_empty_dirs(get_hermes_home(), roots=roots)
     save_tracked(new_tracked)
     _log(f"QUICK_SUMMARY: {deleted} files, {empty_removed} dirs, {fmt_size(freed)}")
     return {"deleted": deleted, "empty_dirs": empty_removed, "freed": freed, "errors": errors}
@@ -310,13 +336,18 @@ def _subdirs(dirpath: Path, exclude: frozenset) -> list[Path]:
         return []
 
 
-def _sweep_empty_dirs(hermes_home: Path) -> int:
+def _sweep_empty_dirs(hermes_home: Path, *, roots: frozenset[str] | None = None) -> int:
     """Remove empty dirs under HERMES_HOME without recursing into durable/heavy trees (a full
     rglob over a checkout+venv under HERMES_HOME can stall the gateway loop for minutes).
     Iterative post-order so parents emptied by child removal are caught."""
+    if roots is None:
+        roots = _configured_protected_roots()
+        if roots is None:
+            return 0
     removed = 0
+    protected = _EMPTY_DIR_PROTECTED_TOP_LEVEL | roots
     stack: list[tuple[Path, bool]] = [
-        (top, False) for top in _subdirs(hermes_home, _EMPTY_DIR_PROTECTED_TOP_LEVEL | _EMPTY_DIR_SWEEP_PRUNE_DIRS)]
+        (top, False) for top in _subdirs(hermes_home, protected | _EMPTY_DIR_SWEEP_PRUNE_DIRS)]
     while stack:
         dirpath, visited = stack.pop()
         if visited:
@@ -406,14 +437,16 @@ def _inside_git_worktree(path: Path) -> bool:
     return any((parent / ".git").exists() for parent in above) and _git_tracks(resolved)
 
 
-def guess_category(path: Path) -> Optional[str]:
+def guess_category(path: Path, *, roots: frozenset[str] | None = None) -> Optional[str]:
     """Category label for *path*, or None if we shouldn't track it (``post_tool_call`` hook)."""
     if not is_safe_path(path):
         return None
     with contextlib.suppress(ValueError):  # not under HERMES_HOME (/tmp/hermes-*) — name rules only
         rel = path.resolve().relative_to(get_hermes_home())
         top = rel.parts[0] if rel.parts else ""
-        if top in _NEVER_TRACK_TOP_LEVEL or _is_protected_dir(path):
+        if roots is None:
+            roots = _configured_protected_roots()
+        if roots is None or top in _NEVER_TRACK_TOP_LEVEL | roots or _is_protected_dir(path, roots):
             return None
         if top in ("cron", "cronjobs"):
             # Only the disposable ``output/`` subtree; control-plane state (jobs.json,

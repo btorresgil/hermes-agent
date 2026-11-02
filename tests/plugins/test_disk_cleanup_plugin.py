@@ -748,7 +748,7 @@ def test_profile_deleted_mid_cleanup_reply_admits_removed_files(tmp_path, monkey
 
     removed_first = []
 
-    def _delete_home_mid_run(_home):
+    def _delete_home_mid_run(_home, *, roots):
         removed_first.append(not victim.exists())
         mark_named_profile_deleted(home)
         shutil.rmtree(home)
