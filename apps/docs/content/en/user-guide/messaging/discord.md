@@ -373,6 +373,7 @@ discord:
   bots_require_inline_mention: true  # Bot authors must type a literal @mention (default: true)
   free_response_channels: ""      # Comma-separated channel IDs (or YAML list)
   auto_thread: true               # Auto-create threads on @mention
+  auto_thread_channels: []        # Optional channel ID allowlist for auto-threading
   free_response_auto_thread: false # If true, free_response_channels also auto-thread (default: inline)
   reactions: true                 # Add emoji reactions during processing
   ignored_channels: []            # Channel IDs where bot never responds
@@ -469,6 +470,19 @@ Requires `discord.auto_thread: true` (with it off, nothing threads anywhere). [`
 When enabled, every `@mention` in a regular text channel automatically creates a new thread for the conversation. This keeps the main channel clean and gives each conversation its own isolated session history. Once a thread is created, subsequent messages in that thread don't require `@mention` — the bot knows it's already participating. Set [`thread_require_mention`](#discordthread_require_mention) to `true` to disable this in-thread shortcut for multi-bot setups.
 
 Messages sent in existing threads or DMs are unaffected by this setting. Channels listed in `discord.no_thread_channels`, and channels listed in `discord.free_response_channels` unless [`discord.free_response_auto_thread`](#discordfree_response_auto_thread) is `true`, also bypass auto-threading and get inline replies instead.
+
+#### `discord.auto_thread_channels`
+
+**Type:** comma-separated string or list of channel IDs — **Default:** `[]`
+
+When nonempty, only the listed channels can auto-thread. An empty or omitted list preserves the existing behavior. `auto_thread` must still be enabled, `no_thread_channels` still wins on overlap, and free-response channels still need `free_response_auto_thread: true`. This setting does not change which messages the bot responds to.
+
+```yaml
+discord:
+  auto_thread: true
+  auto_thread_channels:
+    - "1234567890"
+```
 
 #### `discord.reactions`
 

@@ -5500,9 +5500,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         auto_threaded_channel = None
         if not is_thread and not isinstance(message.channel, discord.DMChannel):
             no_thread_channels = self._get_no_thread_channels()
+            auto_thread_channels = self._gate_csv_set(self.config.extra.get("auto_thread_channels"))
             # Voice-linked and reply exclusions live in the auto-thread gate below, not in skip_thread.
-            skip_thread = bool(channel_keys & no_thread_channels) or (
-                is_free_channel and not self._discord_free_response_auto_thread()
+            skip_thread = (
+                bool(channel_keys & no_thread_channels)
+                or (bool(auto_thread_channels) and str(message.channel.id) not in auto_thread_channels)
+                or (is_free_channel and not self._discord_free_response_auto_thread())
             )
             auto_thread = self._extra_or_env_flag("auto_thread", "DISCORD_AUTO_THREAD", "true", truthy=True)
             is_reply_message = getattr(message, "type", None) == discord.MessageType.reply
@@ -6460,6 +6463,11 @@ _YAML_WEBSOCKET_LIVENESS_KEYS = (
 )
 
 
+def _discord_extra_only_yaml(discord_cfg: dict) -> dict:
+    """Seed per-adapter options that have no process-global env counterpart."""
+    return {key: discord_cfg[key] for key in ("auto_thread_channels",) if key in discord_cfg}
+
+
 def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     """Translate ``config.yaml`` ``discord:`` keys into env vars (``apply_yaml_config_fn``).
     The adapter reads ``DISCORD_*`` via ``os.getenv()`` at ~50 sites, so this hook owns YAML→env;
@@ -6476,7 +6484,7 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     def _csv(value) -> str:
         return ",".join(str(v) for v in value) if isinstance(value, list) else str(value)
 
-    seeded_extra = {}
+    seeded_extra = _discord_extra_only_yaml(discord_cfg)
     for key, env_key in _YAML_BOOL_ENV_KEYS:
         if key in discord_cfg:
             seeded_extra[key] = discord_cfg[key]  # original type: the shared-key loop seeds bools as bools

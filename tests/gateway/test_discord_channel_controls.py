@@ -1,4 +1,4 @@
-"""Tests for Discord ignored_channels and no_thread_channels config."""
+"""Tests for Discord channel admission and auto-thread routing."""
 
 from types import SimpleNamespace
 from datetime import datetime, timezone, UTC
@@ -177,6 +177,49 @@ async def test_no_thread_channel_skips_auto_thread(adapter, monkeypatch):
     adapter.handle_message.assert_awaited_once()
     event = adapter.handle_message.await_args.args[0]
     assert event.source.chat_type == "group"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "channel_id", "expected_chat_id"),
+    [
+        ({"auto_thread_channels": ["800"]}, 800, "999"),
+        ({"auto_thread_channels": "800, 801"}, 801, "999"),
+        ({"auto_thread_channels": ["800"]}, 801, "801"),
+        ({"auto_thread_channels": []}, 801, "999"),
+        ({}, 801, "999"),
+        ({"auto_thread_channels": ["800"], "no_thread_channels": ["800"]}, 800, "800"),
+        ({"auto_thread_channels": ["800"], "auto_thread": False}, 800, "800"),
+        ({"auto_thread_channels": ["800"], "free_response_channels": ["800"]}, 800, "800"),
+        ({"auto_thread_channels": ["800"], "free_response_channels": ["800"],
+          "free_response_auto_thread": True}, 800, "999"),
+    ],
+    ids=["listed-yaml", "listed-csv", "unlisted", "empty", "unset", "excluded",
+         "master-off", "free-response-inline", "free-response-threaded"],
+)
+async def test_auto_thread_channel_allowlist(adapter, monkeypatch, tmp_path, settings, channel_id, expected_chat_id):
+    import hermes_yaml as yaml
+    from gateway.config import Platform, load_gateway_config
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake-token")
+    # Register cleanup for the legacy settings that the loader bridges into os.environ.
+    for key in ("REQUIRE_MENTION", "AUTO_THREAD", "NO_THREAD_CHANNELS",
+                "FREE_RESPONSE_CHANNELS", "FREE_RESPONSE_AUTO_THREAD"):
+        monkeypatch.setenv(f"DISCORD_{key}", "")
+        monkeypatch.delenv(f"DISCORD_{key}")
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({
+        "discord": {"require_mention": False, "auto_thread": True, **settings},
+    }))
+    adapter.config = load_gateway_config().platforms[Platform.DISCORD]
+    adapter._auto_create_thread = AsyncMock(return_value=FakeThread(channel_id=999))
+
+    await adapter._handle_message(make_message(channel=FakeTextChannel(channel_id=channel_id), content="hello"))
+
+    adapter.handle_message.assert_awaited_once()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.chat_id == expected_chat_id
+    assert event.source.thread_id == ("999" if expected_chat_id == "999" else None)
 
 
 # ── auto-thread failure must not silently fall back to inline (#20243) ──
